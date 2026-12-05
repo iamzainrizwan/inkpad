@@ -206,6 +206,7 @@ function handle(op) {
     case "restore": if (p) p.strokes.push(...op.strokes); break;
     case "clear": if (p) p.strokes = []; break;
     case "bg": if (p) p.bg = op.bg; break;
+    case "img": if (p) p.img = op.img; break;  // a fresh screen snapshot from mosaic
     case "rename": if (p) p.title = op.title; renderList(); break;
     case "addpage": if (!P(op.pageObj.id)) nb.pages.push(op.pageObj); renderList(); break;
     case "delpage":

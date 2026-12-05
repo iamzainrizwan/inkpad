@@ -5,7 +5,7 @@ stdlib only. Run:  python3 tools/inkpad/server.py  [--port 8765]
 Open the printed URL on both devices (iPad over Tailscale or the same wifi).
 Notebook is saved to tools/inkpad/notebook.json.
 """
-import argparse, json, os, queue, shutil, struct, subprocess, tempfile, threading, time, uuid
+import argparse, json, os, queue, re, shutil, struct, subprocess, tempfile, threading, time, uuid
 from urllib.parse import parse_qs, unquote, urlparse
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
@@ -16,6 +16,8 @@ IMG_DIR = os.path.join(os.path.dirname(DATA), "img")
 MAX_UPLOAD = 150 * 1024 * 1024
 SLIDE_W, SLIDE_X, SLIDE_Y = 720, 140, 80   # slide box on the 1000-wide page: room all round to annotate
 DECK_EXT = {".pptx", ".ppt", ".odp", ".key", ".pdf"}
+SCREEN_W, SCREEN_X, SCREEN_Y = 920, 40, 40  # a screen snapshot gets most of the page width
+MAX_SCREEN = 20 * 1024 * 1024
 
 lock = threading.Lock()
 clients = set()  # queues
@@ -186,6 +188,44 @@ def import_deck(filename, body):
     return pages
 
 
+def set_screen(pid, title, body):
+    """A screen snapshot (png) from mosaic: becomes page pid's background, creating the page
+    the first time. The writing stays, so a fresh snapshot of the same view keeps its notes."""
+    global dirty
+    if body[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a png")
+    os.makedirs(IMG_DIR, exist_ok=True)
+    name = f"screen-{pid}-{uuid.uuid4().hex[:6]}.png"  # new name each time: /img/ is cached forever
+    fp = os.path.join(IMG_DIR, name)
+    with open(fp, "wb") as f:
+        f.write(body)
+    iw, ih = png_size(fp)
+    img = {"src": f"img/{name}", "x": SCREEN_X, "y": SCREEN_Y, "w": SCREEN_W, "h": round(SCREEN_W * ih / iw, 1)}
+    with lock:
+        p, old = page(pid), None
+        if p is None:
+            p = new_page(title)
+            p["id"], p["bg"], p["screen"] = pid, "blank", True
+            nb["pages"].append(p)
+            msg = {"type": "addpage", "from": "server", "pageObj": p}
+        else:
+            old = p.get("img")
+            msg = {"type": "img", "from": "server", "page": pid, "img": img}
+        p["img"] = img
+        if title:
+            p["title"] = title[:80]
+        dirty = True
+    if old:
+        try:
+            os.remove(os.path.join(IMG_DIR, os.path.basename(old["src"])))
+        except OSError:
+            pass
+    broadcast(msg)
+    if msg["type"] == "img" and title:
+        broadcast({"type": "rename", "from": "server", "page": pid, "title": p["title"]})
+    return img
+
+
 def broadcast(msg):
     data = json.dumps(msg)
     for q in list(clients):
@@ -256,6 +296,19 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urlparse(self.path)
+        if u.path == "/screen":
+            q = parse_qs(u.query)
+            pid, title = q.get("page", [""])[0], q.get("title", [""])[0]
+            n = int(self.headers.get("Content-Length", 0))
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", pid):
+                return self._send(400, json.dumps({"error": "bad page id"}), "application/json")
+            if not 0 < n <= MAX_SCREEN:
+                return self._send(413, json.dumps({"error": "snapshot too big"}), "application/json")
+            try:
+                img = set_screen(pid, title, self.rfile.read(n))
+            except ValueError as e:
+                return self._send(400, json.dumps({"error": str(e)}), "application/json")
+            return self._send(200, json.dumps({"img": img}), "application/json")
         if u.path == "/upload":
             n = int(self.headers.get("Content-Length", 0))
             if not 0 < n <= MAX_UPLOAD:
