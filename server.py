@@ -18,6 +18,7 @@ SLIDE_W, SLIDE_X, SLIDE_Y = 720, 140, 80   # slide box on the 1000-wide page: ro
 DECK_EXT = {".pptx", ".ppt", ".odp", ".key", ".pdf"}
 SCREEN_W, SCREEN_X, SCREEN_Y = 920, 40, 40  # a screen snapshot gets most of the page width
 MAX_SCREEN = 20 * 1024 * 1024
+frames = {}  # page id -> (n, jpeg bytes): the latest streamed frame, in memory only
 
 lock = threading.Lock()
 clients = set()  # queues
@@ -37,7 +38,7 @@ def load():
 def migrate(book):
     """Older imports were one loose page per slide ("3 · deckname"): fold them into decks."""
     for p in book["pages"]:
-        if p.get("img") and not p.get("deck"):
+        if p.get("img") and not p.get("deck") and not p.get("screen"):  # mosaic's pages aren't decks
             p["deck"] = os.path.basename(p["img"]["src"]).split("-")[0]
             n, _, stem = p["title"].partition(" · ")
             p["deckTitle"] = stem or p["title"]
@@ -226,6 +227,40 @@ def set_screen(pid, title, body):
     return img
 
 
+def set_frame(pid, title, body, w, h):
+    """One frame of mosaic's live stage stream (jpeg). Kept in memory, never written to disk;
+    the page's img becomes a live one (sized to the stream) the first time and whenever the
+    stream changes shape, keeping the writing. Then everyone hears there's a new frame."""
+    global dirty
+    if body[:2] != b"\xff\xd8" or w <= 0 or h <= 0:
+        raise ValueError("not a jpeg")
+    img = {"src": "", "live": True, "x": SCREEN_X, "y": SCREEN_Y, "w": SCREEN_W, "h": round(SCREEN_W * h / w, 1)}
+    msgs, old = [], None
+    with lock:
+        n = frames.get(pid, (0, b""))[0] + 1
+        frames[pid] = (n, body)
+        p = page(pid)
+        if p is None:
+            p = new_page(title or "mosaic")
+            p["id"], p["bg"], p["screen"], p["img"] = pid, "blank", True, img
+            nb["pages"].append(p)
+            msgs.append({"type": "addpage", "from": "server", "pageObj": p})
+            dirty = True
+        elif not (p.get("img") or {}).get("live") or p["img"]["h"] != img["h"]:
+            old = p.get("img")
+            p["img"] = img
+            msgs.append({"type": "img", "from": "server", "page": pid, "img": img})
+            dirty = True
+    if old and old.get("src"):
+        try:
+            os.remove(os.path.join(IMG_DIR, os.path.basename(old["src"])))
+        except OSError:
+            pass
+    for m in msgs:
+        broadcast(m)
+    broadcast({"type": "frame", "from": "server", "page": pid, "n": n})
+
+
 def broadcast(msg):
     data = json.dumps(msg)
     for q in list(clients):
@@ -265,6 +300,13 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "public, max-age=31536000, immutable")
             self.end_headers()
             self.wfile.write(data)
+        elif path.startswith("/live/"):
+            pid = os.path.basename(unquote(path))
+            with lock:
+                fr = frames.get(pid)
+            if fr is None:
+                return self._send(404, "no stream", "text/plain")
+            self._send(200, fr[1], "image/jpeg")
         elif path == "/state":
             with lock:
                 self._send(200, json.dumps(nb), "application/json")
@@ -309,6 +351,20 @@ class H(BaseHTTPRequestHandler):
             except ValueError as e:
                 return self._send(400, json.dumps({"error": str(e)}), "application/json")
             return self._send(200, json.dumps({"img": img}), "application/json")
+        if u.path == "/frame":
+            q = parse_qs(u.query)
+            pid, title = q.get("page", [""])[0], q.get("title", [""])[0]
+            n = int(self.headers.get("Content-Length", 0))
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", pid):
+                return self._send(400, json.dumps({"error": "bad page id"}), "application/json")
+            if not 0 < n <= MAX_SCREEN:
+                return self._send(413, json.dumps({"error": "frame too big"}), "application/json")
+            body = self.rfile.read(n)
+            try:
+                set_frame(pid, title, body, int(q.get("w", ["0"])[0]), int(q.get("h", ["0"])[0]))
+            except ValueError as e:
+                return self._send(400, json.dumps({"error": str(e)}), "application/json")
+            return self._send(200, "{}", "application/json")
         if u.path == "/upload":
             n = int(self.headers.get("Content-Length", 0))
             if not 0 < n <= MAX_UPLOAD:

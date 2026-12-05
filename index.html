@@ -207,6 +207,7 @@ function handle(op) {
     case "clear": if (p) p.strokes = []; break;
     case "bg": if (p) p.bg = op.bg; break;
     case "img": if (p) p.img = op.img; break;  // a fresh screen snapshot from mosaic
+    case "frame": if (op.page === cur) loadFrame(op.page); return;  // mosaic's live stage
     case "rename": if (p) p.title = op.title; renderList(); break;
     case "addpage": if (!P(op.pageObj.id)) nb.pages.push(op.pageObj); renderList(); break;
     case "delpage":
@@ -332,9 +333,23 @@ function slideImg(pg) {
   if (!im) { im = new Image(); im.onload = () => { reqBase(); }; im.src = pg.img.src; imgCache.set(pg.img.src, im); }
   return im.complete && im.naturalWidth ? im : null;
 }
+// mosaic's live stage: the newest frame is fetched when the server says there is one;
+// frames that arrive while one is still loading are skipped, so a slow link just drops them
+const liveFrames = {};  // page id -> { im, loading, again }
+function loadFrame(pid) {
+  const F = liveFrames[pid] || (liveFrames[pid] = { im: null, loading: false, again: false });
+  if (F.loading) { F.again = true; return; }
+  F.loading = true; F.again = false;
+  const im = new Image();
+  im.onload = () => { F.loading = false; F.im = im; if (pid === cur) reqBase(); if (F.again) loadFrame(pid); };
+  im.onerror = () => { F.loading = false; if (F.again) loadFrame(pid); };
+  im.src = `live/${pid}?t=${Date.now()}`;
+}
 function drawSlide(ctx, pg) {
   if (!pg.img) return;
-  const r = pg.img, im = slideImg(pg);
+  const r = pg.img;
+  if (r.live && !liveFrames[pg.id]) loadFrame(pg.id);
+  const im = r.live ? liveFrames[pg.id] && liveFrames[pg.id].im : slideImg(pg);
   if (im) ctx.drawImage(im, r.x, r.y, r.w, r.h);
   else { ctx.fillStyle = "#f1f2f5"; ctx.fillRect(r.x, r.y, r.w, r.h); }
   ctx.strokeStyle = "#c9ccd3"; ctx.lineWidth = 1; ctx.strokeRect(r.x, r.y, r.w, r.h);
