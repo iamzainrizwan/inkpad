@@ -1,7 +1,13 @@
-# inkpad
+<p align="center">
+  <img src="assets/logo.svg" width="112" alt="inkpad logo">
+</p>
+
+<h1 align="center">inkpad</h1>
 
 a mini onenote for tutoring: write on the ipad with the pencil, it shows up live on
 the laptop (and anything else that has the page open).
+
+![a tutoring page: a quadratic worked through in pen and highlighter, with its graph](assets/screenshot.png)
 
 - pen (pressure), highlighter, stroke eraser, undo, pages, grid / lined / blank paper
 - **follow**: other devices jump to the page and spot you're writing on
